@@ -243,7 +243,61 @@ export class SitecoreDate {
 }
 
 /** The name of a cast; `none` publishes a value as the page holds it. */
-export type ValueCastName = 'none' | 'number' | 'boolean' | 'date' | 'minutes';
+export type ValueCastName = 'none' | 'number' | 'boolean' | 'date' | 'minutes' | 'text';
+
+const MARKUP_UNSEEN = /<!--[\s\S]*?-->|<[sS][cC][rR][iI][pP][tT][^>]*>[\s\S]*?<\/[sS][cC][rR][iI][pP][tT][^>]*>|<[sS][tT][yY][lL][eE][^>]*>[\s\S]*?<\/[sS][tT][yY][lL][eE][^>]*>/g;
+
+const MARKUP_TAG = /<\/?([A-Za-z][A-Za-z0-9]*)[^>]*>/g;
+
+const MARKUP_REFERENCE = /&(#[xX][0-9A-Fa-f]{1,6}|#[0-9]{1,7}|[A-Za-z]{2,6});/g;
+
+const MARKUP_BREAKING: ReadonlySet<string> = new Set( [
+	'address', 'article', 'aside', 'blockquote', 'br', 'dd', 'div', 'dl', 'dt', 'figcaption', 'figure', 'footer',
+	'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'li', 'main', 'nav', 'ol', 'p', 'pre', 'section', 'table',
+	'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'ul'
+] );
+
+const MARKUP_NAMED: ReadonlyMap<string, string> = new Map( [
+	['amp', '&'], ['lt', '<'], ['gt', '>'], ['quot', '"'], ['apos', '\''], ['nbsp', ' '],
+	['ndash', '–'], ['mdash', '—'], ['lsquo', '‘'], ['rsquo', '’'], ['ldquo', '“'],
+	['rdquo', '”'], ['hellip', '…'], ['copy', '©'], ['reg', '®'], ['trade', '™'],
+	['euro', '€'], ['pound', '£']
+] );
+
+/**
+ * Text that may hold HTML, as a Rich Text field gives it, with the markup taken out: comments, scripts and styles
+ * removed whole, a tag that breaks a line read as a space and every other tag removed, the character references a
+ * rich text editor writes decoded once, and each run of whitespace made one space. Empty when nothing else was there.
+ */
+function plainText( source: string ): string {
+	const decoded = source
+		.replace( MARKUP_UNSEEN, '' )
+		.replace( MARKUP_TAG, ( _tag, name: string ) => MARKUP_BREAKING.has( name.toLowerCase() ) ? ' ' : '' )
+		.replace( MARKUP_REFERENCE, ( reference, body: string ) => {
+			if ( body[0] !== '#' ) return MARKUP_NAMED.get( body ) ?? reference;
+
+			const hex = body[1] === 'x' || body[1] === 'X';
+			const point = Number.parseInt( body.slice( hex ? 2 : 1 ), hex ? 16 : 10 );
+
+			return point === 0 || point > 0x10FFFF || ( point >= 0xD800 && point <= 0xDFFF ) ? reference : String.fromCodePoint( point );
+		} );
+
+	let spaced = '';
+	let pending = false;
+
+	for ( const character of decoded ) {
+		if ( WHITESPACE.includes( character ) ) {
+			pending = spaced.length > 0;
+
+			continue;
+		}
+
+		spaced += pending ? ` ${character}` : character;
+		pending = false;
+	}
+
+	return spaced;
+}
 
 const PLAIN_NUMBER = /^-?[0-9]{1,9}(\.[0-9]{1,6})?$/;
 
@@ -304,7 +358,10 @@ export class ValueCast {
 	/** An ISO 8601 duration, from a number of minutes, from text naming minutes such as `"5 min"`, or from a duration. */
 	static readonly MINUTES = new ValueCast( '/minutes', 'minutes' );
 
-	private static readonly CASTS: readonly ValueCast[] = [ValueCast.NUMBER, ValueCast.BOOLEAN, ValueCast.DATE, ValueCast.MINUTES];
+	/** Text with its markup taken out, as `plainText` reads a Rich Text value; a value that is no string is left as it is. */
+	static readonly TEXT = new ValueCast( '/text', 'text' );
+
+	private static readonly CASTS: readonly ValueCast[] = [ValueCast.NUMBER, ValueCast.BOOLEAN, ValueCast.DATE, ValueCast.MINUTES, ValueCast.TEXT];
 
 	private constructor( readonly suffix: string, private readonly which: ValueCastName ) {}
 
@@ -322,8 +379,17 @@ export class ValueCast {
 			case 'boolean': return ValueCast.convertBoolean( value );
 			case 'date': return ValueCast.convertDate( value );
 			case 'minutes': return ValueCast.convertMinutes( value );
+			case 'text': return ValueCast.convertText( value );
 			default: return value;
 		}
+	}
+
+	private static convertText( value: JsonValue | null ): JsonValue | null {
+		if ( typeof value !== 'string' ) return value;
+
+		const plain = plainText( value );
+
+		return plain.length === 0 ? null : plain;
 	}
 
 	private static textOf( value: JsonValue | null ): string | null {
@@ -540,12 +606,12 @@ export class PageAddress {
 }
 
 /** Which part of a field a field token reads. */
-export type FieldMember = 'value' | 'src' | 'href';
+export type FieldMember = 'value' | 'src' | 'href' | 'url';
 
 /** Which page value a page token reads. */
 export type PageKey = 'url' | 'language' | 'created' | 'updated';
 
-const FIELD_MEMBERS: readonly FieldMember[] = ['src', 'href'];
+const FIELD_MEMBERS: readonly FieldMember[] = ['src', 'href', 'url'];
 
 const PAGE_KEYS: readonly PageKey[] = ['url', 'language', 'created', 'updated'];
 
@@ -598,7 +664,7 @@ export abstract class RenderToken {
 		return null;
 	}
 
-	/** A field key split into the field's name, the member a `/src` or `/href` suffix names, and the cast a trailing cast suffix names. */
+	/** A field key split into the field's name, the member a `/src`, `/href` or `/url` suffix names, and the cast a trailing cast suffix names. */
 	protected static split( key: string ): { name: string; member: FieldMember; cast: ValueCast } {
 		const { cast, rest } = ValueCast.trailing( key );
 		const slash = rest.lastIndexOf( '/' );
@@ -698,11 +764,20 @@ export class EachToken extends RenderToken {
 }
 
 /** What of the item being repeated a selected token reads. */
-export type SelectedPart = 'displayName' | 'name' | 'field';
+export type SelectedPart = 'displayName' | 'name' | 'url' | 'position' | 'field' | 'id' | 'pageSlug' | 'siteSlug';
+
+const SELECTED_BUILT: readonly { opening: string; part: SelectedPart }[] = [
+	{ opening: 'id/', part: 'id' },
+	{ opening: 'slug/page/', part: 'pageSlug' },
+	{ opening: 'slug/site/', part: 'siteSlug' }
+];
 
 /**
- * `selected:displayName`, `selected:name` or `selected:field:<name>`, optionally with `/src` or `/href`: a value
- * of the item a repeat is publishing an entry for. Outside a repeat it names nothing.
+ * `selected:displayName`, `selected:name`, `selected:url`, `selected:position` or `selected:field:<name>`,
+ * optionally with `/src` or `/href`: a value of the item a repeat is publishing an entry for, or the entry's
+ * place among those the repeat publishes. `selected:id/<fragment>`, `selected:slug/page/<fragment>` and
+ * `selected:slug/site/<fragment>` build an identity for the item, the fragment held in `field`. Outside a repeat it
+ * names nothing.
  */
 export class SelectedToken extends RenderToken {
 	constructor( readonly part: SelectedPart, readonly field = '', readonly member: FieldMember = 'value', readonly cast: ValueCast = ValueCast.NONE ) {
@@ -710,7 +785,11 @@ export class SelectedToken extends RenderToken {
 	}
 
 	static parse( key: string ): SelectedToken | null {
-		if ( key === 'displayName' || key === 'name' ) return new SelectedToken( key );
+		if ( key === 'displayName' || key === 'name' || key === 'url' || key === 'position' ) return new SelectedToken( key );
+
+		const built = SELECTED_BUILT.find( candidate => key.startsWith( candidate.opening ) && key.length > candidate.opening.length );
+
+		if ( built !== undefined ) return new SelectedToken( built.part, key.slice( built.opening.length ) );
 
 		if ( !key.startsWith( 'field:' ) ) return null;
 
@@ -720,6 +799,10 @@ export class SelectedToken extends RenderToken {
 	}
 
 	get text(): string {
+		const built = SELECTED_BUILT.find( candidate => candidate.part === this.part );
+
+		if ( built !== undefined ) return `${SENTINEL}selected:${built.opening}${this.field}`;
+
 		if ( this.part !== 'field' ) return `${SENTINEL}selected:${this.part}`;
 
 		return `${SENTINEL}selected:field:${this.field}${RenderToken.memberText( this.member )}${this.cast.suffix}`;
@@ -1222,7 +1305,7 @@ export class Repeat {
 		let lackedNeeds = false;
 
 		for ( const item of items ) {
-			const resolved = this.entry.entryFor( block.withSelected( item ), depth );
+			const resolved = this.entry.entryFor( block.withSelected( item, entries.length + 1 ), depth );
 
 			if ( resolved === undefined ) continue;
 
@@ -1390,9 +1473,28 @@ function selectedItemOf( item: JsonObject ): SelectedItem {
 		id: typeof item['id'] === 'string' ? item['id'] : '',
 		name,
 		displayName: typeof displayName === 'string' && displayName.trim().length > 0 ? displayName : name,
-		fields: isJsonObject( fields ) ? fields : null,
-		...( typeof url === 'string' ? { url } : {} )
+		fields: isJsonObject( fields ) ? fields : queryFieldsOf( item ),
+		...( typeof url === 'string' ? { url } : isJsonObject( url ) && typeof url['path'] === 'string' ? { url: url['path'] } : {} )
 	};
+}
+
+/**
+ * The fields of an item a component's own GraphQL query returned, each as a route field holds it: a property
+ * holding an object `jsonValue` is that object, one holding `value` and no `jsonValue` is `{ value }`, and any
+ * other property is no field. Null when the item has none.
+ */
+function queryFieldsOf( item: JsonObject ): Record<string, unknown> | null {
+	const fields: Record<string, unknown> = {};
+
+	for ( const [name, property] of Object.entries( item ) ) {
+		if ( !isJsonObject( property ) ) continue;
+
+		if ( 'jsonValue' in property ) {
+			if ( isJsonObject( property['jsonValue'] ) ) fields[name] = property['jsonValue'];
+		} else if ( 'value' in property ) fields[name] = { value: property['value'] };
+	}
+
+	return Object.keys( fields ).length > 0 ? fields : null;
 }
 
 /**
@@ -1468,10 +1570,20 @@ export class Placement {
 	 * carrying a `url` sits under the first item's `url`.
 	 */
 	itemsIn( field: string ): SelectedItem[] {
-		const items = selectedItemsOf( this.fields?.[field] );
+		const items = selectedItemsOf( this.held( field ) );
 		const leadsWithDatasource = field === CHILDREN_FIELD && this.leadsWithDatasource( items );
 
 		return items.filter( ( item, index ) => !( index === 0 && leadsWithDatasource ) && !this.isDatasource( item ) );
+	}
+
+	/**
+	 * What the fields hold under the field: the key itself where the fields have it, else the key split at each dot
+	 * and walked through objects, which reaches a list inside a component's own query result.
+	 */
+	private held( field: string ): unknown {
+		if ( !isJsonObject( this.fields ) || Object.hasOwn( this.fields, field ) ) return this.fields?.[field];
+
+		return field.split( '.' ).reduce<unknown>( ( node, step ) => isJsonObject( node ) && Object.hasOwn( node, step ) ? node[step] : undefined, this.fields );
 	}
 
 	/** The datasource's id when the datasource is one; null for a path or an empty datasource, which leave no item out. */
@@ -1859,7 +1971,8 @@ export class ReferenceBlock {
 		selected: SelectedItem | null = null,
 		private readonly external: ExternalValues | null = null,
 		private readonly current: Placement | null = null,
-		private readonly currentAlone = false ) {
+		private readonly currentAlone = false,
+		private readonly position = 0 ) {
 		this.records = records;
 		this.repeats = repeats;
 		this.selected = selected;
@@ -1877,12 +1990,12 @@ export class ReferenceBlock {
 	 * wire carries under `data.page`; a date left null falls back to the wire. This block is left as it is.
 	 */
 	withPageDates( dates: PageItemDates | null | undefined ): ReferenceBlock {
-		return new ReferenceBlock( this.component, this.route, this.context, dates ?? null, this.records, this.repeats, this.selected, this.external, this.current, this.currentAlone );
+		return new ReferenceBlock( this.component, this.route, this.context, dates ?? null, this.records, this.repeats, this.selected, this.external, this.current, this.currentAlone, this.position );
 	}
 
 	/** A block like this one that also answers for the values the head supplies. This block is left as it is. */
 	withExternalValues( external: ExternalValues | null | undefined ): ReferenceBlock {
-		return new ReferenceBlock( this.component, this.route, this.context, this.dates, this.records, this.repeats, this.selected, external ?? null, this.current, this.currentAlone );
+		return new ReferenceBlock( this.component, this.route, this.context, this.dates, this.records, this.repeats, this.selected, external ?? null, this.current, this.currentAlone, this.position );
 	}
 
 	/** The value the head supplies for the text; null when it has none, undefined when the text is not its token. */
@@ -1897,10 +2010,11 @@ export class ReferenceBlock {
 
 	/**
 	 * A block like this one while a repeat publishes the entry for the item: selected tokens read the item, every
-	 * other token reads what it read before. This block is left as it is.
+	 * other token reads what it read before. The position is the entry's place among those its repeat publishes,
+	 * counted from one, which `selected:position` reads; a place below one names nothing. This block is left as it is.
 	 */
-	withSelected( item: SelectedItem ): ReferenceBlock {
-		return new ReferenceBlock( this.component, this.route, this.context, this.dates, this.records, this.repeats, item, this.external, this.current, this.currentAlone );
+	withSelected( item: SelectedItem, position = 0 ): ReferenceBlock {
+		return new ReferenceBlock( this.component, this.route, this.context, this.dates, this.records, this.repeats, item, this.external, this.current, this.currentAlone, position );
 	}
 
 	/**
@@ -1908,7 +2022,7 @@ export class ReferenceBlock {
 	 * read its fields, every other token reads what it read before. This block is left as it is.
 	 */
 	withPlacement( placement: Placement ): ReferenceBlock {
-		return new ReferenceBlock( this.component, this.route, this.context, this.dates, this.records, this.repeats, this.selected, this.external, placement, false );
+		return new ReferenceBlock( this.component, this.route, this.context, this.dates, this.records, this.repeats, this.selected, this.external, placement, false, this.position );
 	}
 
 	/**
@@ -1916,7 +2030,7 @@ export class ReferenceBlock {
 	 * {@link withPlacement}, and a repeat over the placement's own component reads it alone. This block is left as it is.
 	 */
 	withPlacementAlone( placement: Placement ): ReferenceBlock {
-		return new ReferenceBlock( this.component, this.route, this.context, this.dates, this.records, this.repeats, this.selected, this.external, placement, true );
+		return new ReferenceBlock( this.component, this.route, this.context, this.dates, this.records, this.repeats, this.selected, this.external, placement, true, this.position );
 	}
 
 	/** The Auto identity of the placement the block reads, its fragment suffixed by the placement's short identity; null when it reads none. */
@@ -1961,7 +2075,38 @@ export class ReferenceBlock {
 
 		if ( part === 'name' ) return this.selected.name;
 
+		if ( part === 'url' ) return this.url( this.selected.url, 'href' );
+
+		if ( part === 'position' ) return this.position > 0 ? this.position : null;
+
+		if ( part === 'id' ) return this.selectedId( this.selected, field );
+
+		if ( part === 'pageSlug' ) return ReferenceBlock.selectedSlug( this.selected, this.address.idBase( this.itemPath ), field );
+
+		if ( part === 'siteSlug' ) return ReferenceBlock.selectedSlug( this.selected, `${this.address.root}/`, field );
+
 		return this.memberOf( member( this.selected.fields, field, 'value' ), fieldPart );
+	}
+
+	/**
+	 * The item's identity for the fragment: on a root-relative address, what a page there publishes as its Auto
+	 * identity; on any other, the address, one slash and the fragment. Null where the item carries no address.
+	 */
+	private selectedId( item: SelectedItem, fragment: string ): string | null {
+		const url = item.url;
+
+		if ( typeof url !== 'string' || url.length === 0 ) return null;
+
+		return url.startsWith( '/' ) && !url.startsWith( '//' )
+			? this.address.id( url, fragment )
+			: `${trimEnd( this.absolute( url ), '/' )}/#${fragment}`;
+	}
+
+	/** The base, then the fragment, a hyphen and the item's name as a slug; null where the name slugs away. */
+	private static selectedSlug( item: SelectedItem, idBase: string, fragment: string ): string | null {
+		const slug = Slug.from( item.name ).text;
+
+		return slug.length === 0 ? null : `${idBase}#${fragment}-${slug}`;
 	}
 
 	/** The value the token text names, or null when it is not a token or names nothing. */
@@ -1971,13 +2116,18 @@ export class ReferenceBlock {
 
 	/**
 	 * A field's value, or for an image or link its URL: a root-relative URL joined to the site root when there is
-	 * one, a protocol-relative URL given `https:`, and an image's `w`, `h`, `mw` and `mh` parameters removed.
+	 * one, a protocol-relative URL given `https:`, and an image's `w`, `h`, `mw` and `mh` parameters removed. Its
+	 * `url` is the address of the first item the field selects.
 	 */
 	fieldValue( field: string, part: FieldMember ): JsonValue | null {
+		if ( part === 'url' ) return this.url( this.selectedIn( field )[0]?.url, 'href' );
+
 		return this.memberOf( member( this.fields, field, 'value' ), part );
 	}
 
 	private memberOf( value: unknown, part: FieldMember ): JsonValue | null {
+		if ( part === 'url' ) return null;
+
 		if ( part !== 'value' ) return this.url( member( value, part ), part );
 
 		if ( isJsonObject( value ) ) {
