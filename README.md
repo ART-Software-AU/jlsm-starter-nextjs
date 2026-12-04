@@ -159,7 +159,7 @@ This renderer reads contracts **2** and **3**. A graph for pages is on contract 
 `jsonTemplate`, `references`, `jlsmSiteRoot`, `jlsmDefaultLanguage` and `jlsmContract`. A graph that describes
 a component is on contract 3 and also carries `jlsmComponent`; it publishes only on pages that place that
 component, once or once per placement. A datasource on any other contract emits nothing. Upgrade the app,
-republish every graph, then copy the new files here.
+rebuild every graph, then copy the new files here.
 
 Some features kept contract 2, so an engine copied before they were added does not warn: it leaves the
 property out, or publishes it as before. If any of these is missing from your page, copy the engine from this

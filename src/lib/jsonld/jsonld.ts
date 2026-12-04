@@ -473,7 +473,7 @@ export class ValueCast {
 	}
 
 	private static namesMinutes( remainder: string ): boolean {
-		const unit = trimmed( remainder ).replace( ASCII_UPPER, letter => letter.toLowerCase() );
+		const unit = asciiLowered( trimmed( remainder ) );
 
 		return unit.length === 0 || MINUTES_UNIT.test( unit );
 	}
@@ -626,6 +626,9 @@ export abstract class RenderToken {
 	/** The token as a compiled template carries it. */
 	abstract get text(): string;
 
+	/** What the token stands for, in plain words, for a report on a compiled document. */
+	abstract get words(): string;
+
 	/** True when the token reads one of the page's dates. */
 	get namesPageDate(): boolean {
 		return false;
@@ -689,24 +692,61 @@ export abstract class RenderToken {
 	}
 }
 
-/** `field:<name>`, with `/src` or `/href`, then a cast suffix: one of the page's own fields, converted by its cast. */
-export class FieldToken extends RenderToken {
+/**
+ * A token reading a field: of the page, of the component a graph describes or of the item a repeat publishes an entry
+ * for. Its member names the part of the field's value it reads, and its cast converts what it reads. A selected token
+ * that reads no field holds an empty field, except for an identity built for the selected item (`id`, `pageSlug`,
+ * `siteSlug`), where the field holds the identity's fragment rather than a field's name.
+ */
+export abstract class FieldReadToken extends RenderToken {
 	constructor( readonly field: string, readonly member: FieldMember = 'value', readonly cast: ValueCast = ValueCast.NONE ) {
 		super();
 	}
 
+	get text(): string {
+		return `${this.source}${this.field}${RenderToken.memberText( this.member )}${this.cast.suffix}`;
+	}
+
+	get words(): string {
+		if ( this.member === 'src' ) return `the address of ${this.owner} ${this.field} image or file`;
+
+		if ( this.member === 'href' ) return `the address of ${this.owner} ${this.field} link`;
+
+		return `${this.owner} ${this.field}`;
+	}
+
+	valueIn( block: ReferenceBlock ): JsonValue | null {
+		return this.cast.convert( this.read( block ) );
+	}
+
+	/** The text the token opens with, up to the field's name. */
+	protected abstract get source(): string;
+
+	/** Whose field the token reads, in words: `the page's`. */
+	protected abstract get owner(): string;
+
+	/** The part of the field the member names, in the block, before the cast. */
+	protected abstract read( block: ReferenceBlock ): JsonValue | null;
+}
+
+/** `field:<name>`, with `/src`, `/href` or `/url`, then a cast suffix: one of the page's own fields, converted by its cast. */
+export class FieldToken extends FieldReadToken {
 	static parse( key: string ): FieldToken | null {
 		const { name, member, cast } = RenderToken.split( key );
 
 		return name.length === 0 ? null : new FieldToken( name, member, cast );
 	}
 
-	get text(): string {
-		return `${SENTINEL}field:${this.field}${RenderToken.memberText( this.member )}${this.cast.suffix}`;
+	protected get source(): string {
+		return `${SENTINEL}field:`;
 	}
 
-	valueIn( block: ReferenceBlock ): JsonValue | null {
-		return this.cast.convert( block.fieldValue( this.field, this.member ) );
+	protected get owner(): string {
+		return "the page's";
+	}
+
+	protected read( block: ReferenceBlock ): JsonValue | null {
+		return block.fieldValue( this.field, this.member );
 	}
 }
 
@@ -715,23 +755,23 @@ export class FieldToken extends RenderToken {
  * component a graph describes, converted by its cast. It names nothing where the block holds no placement, and
  * inside a repeated entry.
  */
-export class ComponentFieldToken extends RenderToken {
-	constructor( readonly field: string, readonly member: FieldMember = 'value', readonly cast: ValueCast = ValueCast.NONE ) {
-		super();
-	}
-
+export class ComponentFieldToken extends FieldReadToken {
 	static parse( key: string ): ComponentFieldToken | null {
 		const { name, member, cast } = RenderToken.split( key );
 
 		return name.length === 0 ? null : new ComponentFieldToken( name, member, cast );
 	}
 
-	get text(): string {
-		return `${SENTINEL}component:field:${this.field}${RenderToken.memberText( this.member )}${this.cast.suffix}`;
+	protected get source(): string {
+		return `${SENTINEL}component:field:`;
 	}
 
-	valueIn( block: ReferenceBlock ): JsonValue | null {
-		return this.cast.convert( block.componentFieldValue( this.field, this.member ) );
+	protected get owner(): string {
+		return "the component's";
+	}
+
+	protected read( block: ReferenceBlock ): JsonValue | null {
+		return block.componentFieldValue( this.field, this.member );
 	}
 }
 
@@ -758,6 +798,10 @@ export class EachToken extends RenderToken {
 		return `${SENTINEL}each:${this.key}`;
 	}
 
+	get words(): string {
+		return 'one entry for each item a repeat finds on the page';
+	}
+
 	valueIn(): JsonValue | null {
 		return null;
 	}
@@ -779,9 +823,9 @@ const SELECTED_BUILT: readonly { opening: string; part: SelectedPart }[] = [
  * `selected:slug/site/<fragment>` build an identity for the item, the fragment held in `field`. Outside a repeat it
  * names nothing.
  */
-export class SelectedToken extends RenderToken {
-	constructor( readonly part: SelectedPart, readonly field = '', readonly member: FieldMember = 'value', readonly cast: ValueCast = ValueCast.NONE ) {
-		super();
+export class SelectedToken extends FieldReadToken {
+	constructor( readonly part: SelectedPart, field = '', member: FieldMember = 'value', cast: ValueCast = ValueCast.NONE ) {
+		super( field, member, cast );
 	}
 
 	static parse( key: string ): SelectedToken | null {
@@ -805,11 +849,29 @@ export class SelectedToken extends RenderToken {
 
 		if ( this.part !== 'field' ) return `${SENTINEL}selected:${this.part}`;
 
-		return `${SENTINEL}selected:field:${this.field}${RenderToken.memberText( this.member )}${this.cast.suffix}`;
+		return super.text;
 	}
 
-	valueIn( block: ReferenceBlock ): JsonValue | null {
-		return this.cast.convert( block.selectedValue( this.part, this.field, this.member ) );
+	get words(): string {
+		switch ( this.part ) {
+			case 'displayName': return "the selected item's display name";
+			case 'name': return "the selected item's name";
+			case 'url': return "the selected item's address";
+			case 'position': return "the entry's position in the list";
+			default: return super.words;
+		}
+	}
+
+	protected get source(): string {
+		return `${SENTINEL}selected:field:`;
+	}
+
+	protected get owner(): string {
+		return "the selected item's";
+	}
+
+	protected read( block: ReferenceBlock ): JsonValue | null {
+		return block.selectedValue( this.part, this.field, this.member );
 	}
 }
 
@@ -829,6 +891,10 @@ export class RecordToken extends RenderToken {
 		return `${SENTINEL}record:${this.id.dashed}`;
 	}
 
+	get words(): string {
+		return 'a value from a shared record';
+	}
+
 	valueIn( block: ReferenceBlock ): JsonValue | null {
 		return block.recordValue( this.id );
 	}
@@ -842,6 +908,10 @@ export class PageToken extends RenderToken {
 
 	get text(): string {
 		return `${SENTINEL}page:${this.key}`;
+	}
+
+	get words(): string {
+		return `the page's ${this.key}`;
 	}
 
 	get namesPageDate(): boolean {
@@ -863,6 +933,10 @@ export class PageIdToken extends RenderToken {
 		return `${SENTINEL}page:id/${this.fragment}`;
 	}
 
+	get words(): string {
+		return `an identity built from the page's address and #${this.fragment}`;
+	}
+
 	valueIn( block: ReferenceBlock ): JsonValue | null {
 		return block.pageId( this.fragment );
 	}
@@ -880,6 +954,10 @@ export class ComponentIdToken extends RenderToken {
 
 	get text(): string {
 		return `${SENTINEL}component:id/${this.fragment}`;
+	}
+
+	get words(): string {
+		return `an identity built from the page's address, #${this.fragment} and the component it comes from`;
 	}
 
 	valueIn( block: ReferenceBlock ): JsonValue | null {
@@ -910,6 +988,10 @@ export class PageSlugToken extends RenderToken {
 		return `${SENTINEL}page:slug/${this.field}/${this.root}${this.fragment}`;
 	}
 
+	get words(): string {
+		return `an identity built from the page's ${this.field}, or its name when that is blank`;
+	}
+
 	valueIn( block: ReferenceBlock ): JsonValue | null {
 		return block.pageSlug( this.field, this.root, this.fragment );
 	}
@@ -931,6 +1013,10 @@ export class ExternalToken extends RenderToken {
 
 	get text(): string {
 		return `${SENTINEL}external:${this.key}`;
+	}
+
+	get words(): string {
+		return `external data '${this.key}'`;
 	}
 
 	get namesExternal(): boolean {
@@ -1025,8 +1111,8 @@ export class RequiredRepeatGap {
 	/** What the editing chip says for the rendering the repeat withholds. */
 	get withheld(): string {
 		return this.lackedNeeds
-			? `The required repeat over ${this.component} finds items on this page, but none has its required values, so nothing is published here`
-			: `The required repeat over ${this.component} finds nothing on this page, so nothing is published here`;
+			? `The ${this.component} component on this page has items, but none has every required field filled in, so this page gets no entry`
+			: `The ${this.component} component has no items here, so this page gets no entry`;
 	}
 }
 
@@ -1620,7 +1706,7 @@ export class Placement {
 	private leadsWithDatasource( items: SelectedItem[] ): boolean {
 		const name = this.datasourceName;
 
-		return name !== null && items.length > 0 && Placement.asciiLowered( items[0].name ) === Placement.asciiLowered( name ) && Placement.holdsTheRest( items );
+		return name !== null && items.length > 0 && asciiLowered( items[0].name ) === asciiLowered( name ) && Placement.holdsTheRest( items );
 	}
 
 	/** True when every item after the first that carries a `url` sits under the first item's `url`, or the first carries none. */
@@ -1629,17 +1715,13 @@ export class Placement {
 
 		if ( folder === undefined ) return true;
 
-		const under = `${Placement.asciiLowered( trimEnd( folder, '/' ) )}/`;
+		const under = `${asciiLowered( trimEnd( folder, '/' ) )}/`;
 
 		return items
 			.slice( 1 )
 			.map( item => item.url )
 			.filter( ( url ): url is string => url !== undefined )
-			.every( url => Placement.asciiLowered( url ).startsWith( under ) );
-	}
-
-	private static asciiLowered( text: string ): string {
-		return text.replace( ASCII_UPPER, letter => letter.toLowerCase() );
+			.every( url => asciiLowered( url ).startsWith( under ) );
 	}
 }
 
@@ -1746,6 +1828,154 @@ class HeldPageDates {
 
 const heldDates = new HeldPageDates( HELD_LIMIT );
 
+/**
+ * How one JSON-LD component publishes, chosen once from its contract, the component its graph describes, how that
+ * graph publishes across the component's placements, and where the page places the component. Each kind knows the
+ * blocks it resolves its template with, and what the editing chip says of it.
+ */
+abstract class RenderingPublication {
+	/**
+	 * The publication a component on the contract has, describing the component (null for pages), publishing by the
+	 * emission (null for one node) where the page places the component at the placements.
+	 */
+	static of( contract: string, component: string | null, emission: string | null, placements: Placement[] ): RenderingPublication {
+		if ( contract !== CONTRACT && contract !== COMPONENT_CONTRACT ) return new UnreadPublication();
+
+		if ( component === null ) return contract === CONTRACT ? new PageGraphPublication() : new UnnamedComponentPublication();
+
+		if ( placements.length === 0 ) return new UnplacedPublication( component );
+
+		if ( emission === null ) return new FirstPlacementPublication( placements[0] );
+
+		return emission === EMISSION_EACH ? new EachPlacementPublication( component, placements ) : new UnknownEmissionPublication( emission );
+	}
+
+	/** The component the graph describes when the page does not place it; otherwise null. */
+	get unplacedComponent(): string | null {
+		return null;
+	}
+
+	/** What the editing chip says before the template is read, when this publication withholds the page's entry; otherwise null. */
+	get withheld(): string | null {
+		return null;
+	}
+
+	/** The one block, built from the block, a rendering that publishes one document resolves its template with; null when it publishes no single document. */
+	oneDocumentRead( _block: ReferenceBlock ): ReferenceBlock | null {
+		return null;
+	}
+
+	/** The blocks, built from the block, this publication resolves its template with: one per document. */
+	reads( block: ReferenceBlock ): ReferenceBlock[] {
+		const read = this.oneDocumentRead( block );
+
+		return read === null ? [] : [read];
+	}
+
+	/** For the editing chip: what the resolved documents publish, for a publication that counts its placements; otherwise null. */
+	found( _documents: JsonObject[] ): string | null {
+		return null;
+	}
+}
+
+/** A contract this engine does not read: nothing is published and the chip says nothing. */
+class UnreadPublication extends RenderingPublication {}
+
+/** A graph that describes pages, on contract `2`: its template resolved as it stands. */
+class PageGraphPublication extends RenderingPublication {
+	oneDocumentRead( block: ReferenceBlock ): ReferenceBlock | null {
+		return block;
+	}
+}
+
+/** A graph saved on contract `3` that names no component: nothing is published. */
+class UnnamedComponentPublication extends RenderingPublication {
+	get withheld(): string | null {
+		return 'This graph is saved as describing a component but names none, so this page gets no entry. Open the graph in JSON-LD Schema Manager and save it again';
+	}
+}
+
+/** A component graph whose component the page does not place: nothing is published. */
+class UnplacedPublication extends RenderingPublication {
+	constructor( private readonly component: string ) {
+		super();
+	}
+
+	get unplacedComponent(): string | null {
+		return this.component;
+	}
+
+	get withheld(): string | null {
+		return `This page does not use the ${this.component} component, so it gets no entry`;
+	}
+}
+
+/** A component graph publishing one node for the page, read against the component's first placement. */
+class FirstPlacementPublication extends RenderingPublication {
+	constructor( private readonly first: Placement ) {
+		super();
+	}
+
+	oneDocumentRead( block: ReferenceBlock ): ReferenceBlock | null {
+		return block.withPlacement( this.first );
+	}
+}
+
+/** A component graph whose emission mode this engine does not know: nothing is published. */
+class UnknownEmissionPublication extends RenderingPublication {
+	constructor( private readonly emission: string ) {
+		super();
+	}
+
+	get withheld(): string | null {
+		return `The JSON-LD code on this website is older than the entry setting of this graph (${this.emission}), so this page gets no entry. Ask your developer to update it`;
+	}
+}
+
+/**
+ * A component graph publishing a node for each placement of its component, in layout order, each read against that
+ * placement alone and each placement identity once, the first kept.
+ */
+class EachPlacementPublication extends RenderingPublication {
+	constructor( private readonly component: string, private readonly placements: Placement[] ) {
+		super();
+	}
+
+	reads( block: ReferenceBlock ): ReferenceBlock[] {
+		return Placement.distinct( this.placements ).map( placement => block.withPlacementAlone( placement ) );
+	}
+
+	/**
+	 * The count of the documents, one per placement, that leave the page at least one entry once each non-blank `@id`
+	 * is kept the first time only, with a note when some leave none; null when none publishes.
+	 */
+	found( documents: JsonObject[] ): string | null {
+		const seen = new Set<string>();
+		let count = 0;
+
+		for ( const document of documents ) {
+			let kept = false;
+			const graph = document['@graph'];
+
+			for ( const entry of Array.isArray( graph ) ? graph.filter( isJsonObject ) : [document] ) {
+				const id = JsonLdPage.idOf( entry );
+
+				if ( id === null || !seen.has( id ) ) kept = true;
+
+				if ( id !== null ) seen.add( id );
+			}
+
+			if ( kept ) count++;
+		}
+
+		if ( count === 0 ) return null;
+
+		const found = `${this.component}: ${count} entr${count === 1 ? 'y' : 'ies'}`;
+
+		return count < documents.length ? `${found}; some share an @id, so only the first of each is kept` : found;
+	}
+}
+
 /** One JSON-LD component as the wire gives it: its compiled template, its reference block and its contract. */
 export class JsonLdRendering {
 	readonly uid: string | undefined;
@@ -1758,6 +1988,7 @@ export class JsonLdRendering {
 	readonly component: string | null;
 	readonly emission: string | null;
 	readonly placements: Placement[];
+	private readonly publication: RenderingPublication;
 	private notes: { withheld: string | null; found: string | null } | null = null;
 
 	constructor( component: ComponentRendering, route: RouteData | null | undefined, context: Record<string, unknown> | null | undefined, templates: CompiledTemplates = compiledTemplates ) {
@@ -1771,11 +2002,12 @@ export class JsonLdRendering {
 		this.component = namedOrNull( textOf( component.fields?.[COMPONENT_FIELD] ) );
 		this.emission = namedOrNull( textOf( component.fields?.[EMISSION_FIELD] ) );
 		this.placements = this.component === null ? [] : this.block.placementsOf( this.component );
+		this.publication = RenderingPublication.of( contract, this.component, this.emission, this.placements );
 	}
 
 	/** The component the graph describes when the page does not place it, so nothing is published here; otherwise null. */
 	get unplacedComponent(): string | null {
-		return this.contractReadable && this.placements.length === 0 ? this.component : null;
+		return this.publication.unplacedComponent;
 	}
 
 	/**
@@ -1785,7 +2017,7 @@ export class JsonLdRendering {
 	 * this head knows.
 	 */
 	resolve( block: ReferenceBlock ): JsonObject | null {
-		const read = this.oneDocumentRead( block );
+		const read = this.publication.oneDocumentRead( block );
 
 		return read === null ? null : this.template?.resolve( read ) ?? null;
 	}
@@ -1797,7 +2029,7 @@ export class JsonLdRendering {
 	 * {@link resolve} gives, or none.
 	 */
 	resolveAll( block: ReferenceBlock ): JsonObject[] {
-		return this.reads( block )
+		return this.publication.reads( block )
 			.map( read => this.template?.resolve( read ) ?? null )
 			.filter( ( document ): document is JsonObject => document !== null );
 	}
@@ -1821,89 +2053,28 @@ export class JsonLdRendering {
 		return this.chipNotes.found;
 	}
 
-	private get publishesEachPlacement(): boolean {
-		return this.contractReadable && this.component !== null && this.emission === EMISSION_EACH;
-	}
-
 	/** {@link withheld} and {@link placementsFound}, worked out together the first time either is read. */
 	private get chipNotes(): { withheld: string | null; found: string | null } {
 		return this.notes ??= this.notesOf();
 	}
 
 	private notesOf(): { withheld: string | null; found: string | null } {
-		const unplaced = this.unplacedComponent;
+		const withheld = this.publication.withheld;
 
-		if ( unplaced !== null ) return { withheld: `No ${unplaced} on this page, so nothing is published here`, found: null };
-
-		if ( this.contractReadable && !this.contractOk && this.component === null ) return { withheld: 'This graph is on the component contract but names no component, so nothing is published here', found: null };
-
-		if ( this.contractReadable && this.component !== null && this.emission !== null && !this.publishesEachPlacement ) return { withheld: `This head does not know the emission mode ${this.emission}, so nothing is published here`, found: null };
+		if ( withheld !== null ) return { withheld, found: null };
 
 		const template = this.template;
 
 		if ( template === null ) return { withheld: null, found: null };
 
-		const resolutions = this.reads( this.block ).map( read => template.resolution( read ) );
+		const resolutions = this.publication.reads( this.block ).map( read => template.resolution( read ) );
 
 		if ( resolutions.length > 0 && resolutions.every( resolution => resolution.emptyRequiredRepeat !== null ) )
 			return { withheld: resolutions[0].emptyRequiredRepeat?.withheld ?? null, found: null };
 
 		const documents = resolutions.map( resolution => resolution.document ).filter( ( document ): document is JsonObject => document !== null );
 
-		return { withheld: null, found: this.publishesEachPlacement ? this.found( documents ) : null };
-	}
-
-	/**
-	 * The count of the documents, one per placement, that leave the page at least one entry once each non-blank `@id`
-	 * is kept the first time only, with a note when some leave none; null when none publishes.
-	 */
-	private found( documents: JsonObject[] ): string | null {
-		const seen = new Set<string>();
-		let count = 0;
-
-		for ( const document of documents ) {
-			let kept = false;
-			const graph = document['@graph'];
-
-			for ( const entry of Array.isArray( graph ) ? graph.filter( isJsonObject ) : [document] ) {
-				const id = JsonLdPage.idOf( entry );
-
-				if ( id === null || !seen.has( id ) ) kept = true;
-
-				if ( id !== null ) seen.add( id );
-			}
-
-			if ( kept ) count++;
-		}
-
-		if ( count === 0 ) return null;
-
-		const found = `${count} ${this.component} placement${count === 1 ? '' : 's'} found`;
-
-		return count < documents.length ? `${found}; some share an @id, so only the first of each is published` : found;
-	}
-
-	/** The blocks, built from the block, this rendering resolves its template with to publish: one per document. */
-	private reads( block: ReferenceBlock ): ReferenceBlock[] {
-		if ( this.publishesEachPlacement ) return this.distinctPlacements.map( placement => block.withPlacementAlone( placement ) );
-
-		const read = this.oneDocumentRead( block );
-
-		return read === null ? [] : [read];
-	}
-
-	private oneDocumentRead( block: ReferenceBlock ): ReferenceBlock | null {
-		if ( !this.contractReadable ) return null;
-
-		if ( this.component === null ) return this.contractOk ? block : null;
-
-		if ( this.placements.length === 0 || this.emission !== null ) return null;
-
-		return block.withPlacement( this.placements[0] );
-	}
-
-	private get distinctPlacements(): Placement[] {
-		return Placement.distinct( this.placements );
+		return { withheld: null, found: this.publication.found( documents ) };
 	}
 
 	/**
@@ -1954,29 +2125,27 @@ export class ReferenceBlock {
 	private readonly language: string;
 	private readonly name: string;
 	private readonly itemPath: string;
-	private readonly dates: PageItemDates | null;
 	private readonly records: ReadonlyMap<string, JsonValue>;
-	private readonly selected: SelectedItem | null;
+	private readonly dates: PageItemDates | null = null;
+	private readonly external: ExternalValues | null = null;
+	/** The item a repeat is publishing an entry for, or null outside a repeat. */
+	private readonly selected: SelectedItem | null = null;
+	/** The entry's place among those its repeat publishes, counted from one; zero outside a repeat. */
+	private readonly position: number = 0;
+	/** The placement `component:` tokens read, or null when the block reads none. */
+	private readonly current: Placement | null = null;
+	/** The placement a per-placement graph publishes a node for, which a repeat over its own component reads alone; null otherwise. */
+	private readonly alone: Placement | null = null;
 
 	/** The repeats the component's `each:` tokens name, read from its `jlsmRepeats` once per rendering. */
 	readonly repeats: Repeats;
 
 	constructor(
-		private readonly component: Record<string, unknown> | undefined,
+		component: Record<string, unknown> | undefined,
 		private readonly route: RouteData | null | undefined,
-		private readonly context: Record<string, unknown> | null | undefined,
-		dates: PageItemDates | null = null,
-		records: ReadonlyMap<string, JsonValue> = recordsOf( component ),
-		repeats: Repeats = Repeats.parse( textOf( component?.[REPEATS_FIELD] ) ),
-		selected: SelectedItem | null = null,
-		private readonly external: ExternalValues | null = null,
-		private readonly current: Placement | null = null,
-		private readonly currentAlone = false,
-		private readonly position = 0 ) {
-		this.records = records;
-		this.repeats = repeats;
-		this.selected = selected;
-		this.dates = dates;
+		context: Record<string, unknown> | null | undefined ) {
+		this.records = recordsOf( component );
+		this.repeats = Repeats.parse( textOf( component?.[REPEATS_FIELD] ) );
 		this.fields = isJsonObject( route?.fields ) ? route.fields : {};
 		this.page = member( component, DATA_FIELD, 'page' );
 		this.language = ( route?.itemLanguage ?? '' ).trim();
@@ -1990,12 +2159,12 @@ export class ReferenceBlock {
 	 * wire carries under `data.page`; a date left null falls back to the wire. This block is left as it is.
 	 */
 	withPageDates( dates: PageItemDates | null | undefined ): ReferenceBlock {
-		return new ReferenceBlock( this.component, this.route, this.context, dates ?? null, this.records, this.repeats, this.selected, this.external, this.current, this.currentAlone, this.position );
+		return this.with( { dates: dates ?? null } );
 	}
 
 	/** A block like this one that also answers for the values the head supplies. This block is left as it is. */
 	withExternalValues( external: ExternalValues | null | undefined ): ReferenceBlock {
-		return new ReferenceBlock( this.component, this.route, this.context, this.dates, this.records, this.repeats, this.selected, external ?? null, this.current, this.currentAlone, this.position );
+		return this.with( { external: external ?? null } );
 	}
 
 	/** The value the head supplies for the text; null when it has none, undefined when the text is not its token. */
@@ -2014,7 +2183,7 @@ export class ReferenceBlock {
 	 * counted from one, which `selected:position` reads; a place below one names nothing. This block is left as it is.
 	 */
 	withSelected( item: SelectedItem, position = 0 ): ReferenceBlock {
-		return new ReferenceBlock( this.component, this.route, this.context, this.dates, this.records, this.repeats, item, this.external, this.current, this.currentAlone, position );
+		return this.with( { selected: item, position } );
 	}
 
 	/**
@@ -2022,7 +2191,7 @@ export class ReferenceBlock {
 	 * read its fields, every other token reads what it read before. This block is left as it is.
 	 */
 	withPlacement( placement: Placement ): ReferenceBlock {
-		return new ReferenceBlock( this.component, this.route, this.context, this.dates, this.records, this.repeats, this.selected, this.external, placement, false, this.position );
+		return this.with( { current: placement, alone: null } );
 	}
 
 	/**
@@ -2030,7 +2199,12 @@ export class ReferenceBlock {
 	 * {@link withPlacement}, and a repeat over the placement's own component reads it alone. This block is left as it is.
 	 */
 	withPlacementAlone( placement: Placement ): ReferenceBlock {
-		return new ReferenceBlock( this.component, this.route, this.context, this.dates, this.records, this.repeats, this.selected, this.external, placement, true, this.position );
+		return this.with( { current: placement, alone: placement } );
+	}
+
+	/** A copy of this block reading what the changes name differently, and everything else as this block does. This block is left as it is. */
+	private with( changes: { dates?: PageItemDates | null; external?: ExternalValues | null; selected?: SelectedItem | null; position?: number; current?: Placement | null; alone?: Placement | null } ): ReferenceBlock {
+		return Object.assign( Object.create( ReferenceBlock.prototype ) as ReferenceBlock, this, changes );
 	}
 
 	/** The Auto identity of the placement the block reads, its fragment suffixed by the placement's short identity; null when it reads none. */
@@ -2057,7 +2231,7 @@ export class ReferenceBlock {
 	 * component is that placement's.
 	 */
 	placementsOf( component: string ): Placement[] {
-		if ( this.currentAlone && this.current !== null && this.current.componentName === component ) return [this.current];
+		if ( this.alone !== null && this.alone.componentName === component ) return [this.alone];
 
 		return Placement.in( this.route, component );
 	}
@@ -2185,10 +2359,119 @@ export class ReferenceBlock {
 	}
 }
 
+/** A property two declarations of one `@id` give different values: its path, as `a.b`, and each value, as copies. */
+export class DeclarationDifference {
+	constructor( readonly path: string, readonly first: JsonValue, readonly second: JsonValue ) {}
+}
+
+/**
+ * An `@id` declared a second time, and how the second declaration compares with the first. A property one side alone
+ * carries is no disagreement; two objects are compared the same way at every depth; two numbers are compared by value;
+ * two http(s) URLs that differ only by a `v` query parameter are one value; anything else must match exactly, whatever
+ * the order of its keys.
+ */
+export class RepeatedDeclaration {
+	constructor( readonly id: string, private readonly first: JsonObject, private readonly second: JsonObject ) {}
+
+	/** The first property the second declaration gives a different value, or null where it gives none. */
+	get disagreement(): DeclarationDifference | null {
+		return RepeatedDeclaration.differing( this.first, this.second, '' );
+	}
+
+	/** Whether the second declaration carries a property the first lacks, at any depth. */
+	get addsProperties(): boolean {
+		return RepeatedDeclaration.adds( this.first, this.second );
+	}
+
+	private static differing( first: JsonObject, second: JsonObject, path: string ): DeclarationDifference | null {
+		for ( const [key, added] of Object.entries( second ) ) {
+			if ( !Object.hasOwn( first, key ) ) continue;
+
+			const held = first[key];
+			const at = path.length === 0 ? key : `${path}.${key}`;
+
+			if ( isJsonObject( held ) && isJsonObject( added ) ) {
+				const nested = RepeatedDeclaration.differing( held, added, at );
+
+				if ( nested !== null ) return nested;
+
+				continue;
+			}
+
+			if ( RepeatedDeclaration.canonical( held ) === RepeatedDeclaration.canonical( added ) || RepeatedDeclaration.sameUnversioned( held, added ) ) continue;
+
+			return new DeclarationDifference( at, clone( held ), clone( added ) );
+		}
+
+		return null;
+	}
+
+	private static adds( first: JsonObject, second: JsonObject ): boolean {
+		for ( const [key, added] of Object.entries( second ) ) {
+			if ( !Object.hasOwn( first, key ) ) return true;
+
+			const held = first[key];
+
+			if ( isJsonObject( held ) && isJsonObject( added ) && RepeatedDeclaration.adds( held, added ) ) return true;
+		}
+
+		return false;
+	}
+
+	/** True for two URLs that differ only by a `v` query parameter: the version stamp a media library adds to an image read from a page field. */
+	private static sameUnversioned( held: JsonValue, added: JsonValue ): boolean {
+		if ( typeof held !== 'string' || typeof added !== 'string' ) return false;
+
+		const first = RepeatedDeclaration.unversioned( held );
+
+		return first !== null && first === RepeatedDeclaration.unversioned( added );
+	}
+
+	/**
+	 * An http(s) URL as written, with every query parameter named `v` or `V` taken out and nothing else normalised; null
+	 * for any text that does not open with `http://` or `https://`.
+	 */
+	private static unversioned( text: string ): string | null {
+		if ( !text.startsWith( 'http://' ) && !text.startsWith( 'https://' ) ) return null;
+
+		const hash = text.indexOf( '#' );
+		const fragment = hash < 0 ? '' : text.slice( hash );
+		const address = hash < 0 ? text : text.slice( 0, hash );
+		const mark = address.indexOf( '?' );
+
+		if ( mark < 0 ) return address + fragment;
+
+		const query = address.slice( mark + 1 )
+			.split( '&' )
+			.filter( pair => pair.length > 0 && !['v', 'V'].includes( pair.split( '=' )[0] ) )
+			.join( '&' );
+
+		return address.slice( 0, mark ) + ( query.length === 0 ? '' : `?${query}` ) + fragment;
+	}
+
+	/** Key order is a serialisation detail, so it is sorted away at every depth before comparing; a number is written as the value it holds. */
+	private static canonical( value: JsonValue ): string {
+		return JSON.stringify( RepeatedDeclaration.ordered( value ) );
+	}
+
+	private static ordered( value: JsonValue ): JsonValue {
+		if ( Array.isArray( value ) ) return value.map( entry => RepeatedDeclaration.ordered( entry ) );
+
+		if ( !isJsonObject( value ) ) return value;
+
+		const ordered: JsonObject = {};
+
+		for ( const key of Object.keys( value ).sort( ( a, b ) => a < b ? -1 : a > b ? 1 : 0 ) ) ordered[key] = RepeatedDeclaration.ordered( value[key] );
+
+		return ordered;
+	}
+}
+
 /** The page's nodes, collected from every document in wire order and deduplicated by `@id`. */
 export class JsonLdPage {
 	private readonly nodes: JsonObject[] = [];
-	private readonly ids = new Set<string>();
+	private readonly kept = new Map<string, JsonObject>();
+	private readonly drops: RepeatedDeclaration[] = [];
 	private written: string | null = null;
 
 	private readonly noted: JsonLdRendering[] = [];
@@ -2208,6 +2491,14 @@ export class JsonLdPage {
 	}
 
 	/**
+	 * The nodes {@link toJson} leaves out, in the order they were added: each a second declaration of an `@id` an
+	 * earlier node declares, compared with that kept node.
+	 */
+	get dropped(): readonly RepeatedDeclaration[] {
+		return [...this.drops];
+	}
+
+	/**
 	 * Contributes the document's `@graph` entries, or the document itself as one node; given a list, each document's
 	 * in order. The page takes the documents over rather than copying them, so the caller must not change them afterwards.
 	 */
@@ -2223,15 +2514,18 @@ export class JsonLdPage {
 		const graph = document['@graph'];
 
 		for ( const node of Array.isArray( graph ) ? graph.filter( isJsonObject ) : [document] ) {
+			delete node['@context'];
+
 			const id = JsonLdPage.idOf( node );
+			const earlier = id === null ? undefined : this.kept.get( id );
 
-			if ( id !== null ) {
-				if ( this.ids.has( id ) ) continue;
+			if ( id !== null && earlier !== undefined ) {
+				this.drops.push( new RepeatedDeclaration( id, earlier, node ) );
 
-				this.ids.add( id );
+				continue;
 			}
 
-			delete node['@context'];
+			if ( id !== null ) this.kept.set( id, node );
 
 			this.nodes.push( node );
 			this.written = null;
@@ -2410,7 +2704,7 @@ export class ScriptWriter {
 		if ( page.isEmpty && withheld.length > 0 ) return notes.join( '. ' );
 
 		const size = page.isEmpty
-			? 'Nothing to emit yet: no graph has been saved to the datasources on this page.'
+			? 'No entries yet: no graph has been saved for this page, or the values it needs are empty'
 			: `${grouped( page.scriptText.length )} characters, not shown on the published page`;
 
 		return [...notes, size].join( '. ' );
@@ -2488,6 +2782,11 @@ function member( node: unknown, ...keys: string[] ): unknown {
 	}
 
 	return current;
+}
+
+/** The text with the ASCII letters `A` to `Z` lowered and every other character left as it is, the same in every engine. */
+function asciiLowered( text: string ): string {
+	return text.replace( ASCII_UPPER, letter => letter.toLowerCase() );
 }
 
 function namedOrNull( text: string | null ): string | null {
